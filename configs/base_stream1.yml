@@ -24,7 +24,7 @@ workers: 4
 # training
 train:
   dataset: U1652_Random_drone
-  data_path: /root/autodl-tmp/GeoAlign/
+  data_path: ./
   dro_num: 1
   feat: feats/dinov3_vith16plus/28
   loss: 

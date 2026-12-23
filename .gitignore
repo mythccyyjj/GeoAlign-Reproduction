@@ -1,0 +1,29 @@
+# Python / virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Temporary verification artifacts & logs
+_smoke_test_tmp/
+outputs/**/*.log
+*.log
+
+# Nested upstream clone (clone separately via git clone https://github.com/facebookresearch/dinov3.git)
+dinov3/
+
+# Large raw datasets & pre-extracted features (upload via Git LFS or GitHub Releases)
+data/University-Release/
+feats/
+feats_test/
+feats_test_s2d/
+*.t
+*.pth
+*.pt
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

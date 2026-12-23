@@ -17,29 +17,36 @@ def build_dataloaders(opt, sat_mode: str = 'sat', S2D: bool = False):
     if S2D:
         gallset = DATASET[opt.eval.dataset](mode='dro', **opt.eval)
         queryset = DATASET[opt.eval.dataset](mode=sat_mode, **opt.eval)
-    query_loader = DataLoader(queryset, batch_size=opt.eval.batch_size, shuffle=False, num_workers=opt.workers)
-    gall_loader = DataLoader(gallset, batch_size=opt.eval.batch_size, shuffle=False, num_workers=opt.workers)
+    workers = opt.workers if opt.workers is not None else (0 if os.name == 'nt' else 4)
+    query_loader = DataLoader(queryset, batch_size=opt.eval.batch_size, shuffle=False, num_workers=workers)
+    gall_loader = DataLoader(gallset, batch_size=opt.eval.batch_size, shuffle=False, num_workers=workers)
     return query_loader, gall_loader
 
 def main():
     parser = argparse.ArgumentParser(description='DINOv3 Feature Extraction and Saving (Aligned with EM-CVGL)')
-    parser.add_argument('cfg', type=str, help='yaml config path, e.g., configs/base_anyloc_D2S.yml')
+    parser.add_argument('cfg', type=str, help='yaml config path, e.g., configs/base_dinov3_extract_D2S.yml')
     parser.add_argument('--gpu', '-g', default='0', type=str, help='CUDA_VISIBLE_DEVICES')
     parser.add_argument('--model_name', default=None, type=str, help='DINOv3 model name (if not provided, attempt to read from YAML model.dino_model)')
-    parser.add_argument('--dinov3_local_path', default='/root/autodl-tmp/dinov3-main',type=str, help='DINOv3 local torch.hub repository path')
-    parser.add_argument('--weights', type=str, help='DINOv3 weights file path (optional)')
+    parser.add_argument('--dinov3_local_path', default='./dinov3', type=str, help='DINOv3 local torch.hub repository path')
+    parser.add_argument('--weights', type=str, default=None, help='DINOv3 weights file path (optional)')
     parser.add_argument('--agg', default='GeM', type=str, choices=['Avg', 'Max', 'GeM', 'VLAD'], help='Last layer aggregation method (if not provided, read from YAML model.aggre_type, default GeM)')
     parser.add_argument('--num_c', default=None, type=int, help='Number of cluster centers for VLAD (read from YAML model.num_c)')
-    parser.add_argument('--vlad_cache_dir', type=str, help='VLAD cache directory (containing c_centers.pt, read from YAML model.vlad_cache_dir)')
+    parser.add_argument('--vlad_cache_dir', type=str, default=None, help='VLAD cache directory (containing c_centers.pt, read from YAML model.vlad_cache_dir)')
     parser.add_argument('--S2D', action='store_true', help='satellite -> drone swap')
     parser.add_argument('--extend', action='store_true', help='Use extended 160k satellite gallery')
-    parser.add_argument('--save_dir', type=str, default='/root/autodl-tmp/0-pipei-dinov3/feats', help='Relative save directory name under HOME')
-    parser.add_argument('--desc_layer', type=int, nargs='+', default=None, help='List of intermediate layer numbers (e.g., 22 26 30); if not provided, read from YAML or default to the last layer')
+    parser.add_argument('--save_dir', type=str, default=None, help='Output directory for extracted features (overrides YAML model.save_dir)')
+    parser.add_argument('--desc_layer', type=int, nargs='+', default=None, help='List of intermediate layer numbers (e.g., 26 28); if not provided, read from YAML or default to the last layer')
     parser.add_argument('--desc_facet', type=str, default=None, choices=['token', 'query', 'key', 'value'], help='Feature facet (if not provided, read from YAML model.desc_facet, default token)')
     parser.add_argument('--use_cls', action='store_true', help='Whether to include CLS token (only effective when facet is not token; can also be specified in YAML model.use_cls)')
+    parser.add_argument('--workers', type=int, default=None, help='DataLoader workers (defaults to 0 on Windows if unset)')
 
     args = parser.parse_args()
     opt = update_args(args)
+    if args.workers is not None:
+        opt.workers = args.workers
+    elif os.name == 'nt':
+        opt.workers = 0
+
     gpu_str = str(opt.gpu).strip()
     run_device = 'cpu'
     if torch.cuda.is_available():
@@ -54,11 +61,12 @@ def main():
                 os.environ['CUDA_VISIBLE_DEVICES'] = gpu_str
                 run_device = 'cuda:0'
 
-    log_path = osp.join('outputs', opt.cfg.split('/')[-1].split('.')[0])
+    cfg_name = osp.splitext(osp.basename(opt.cfg))[0]
+    log_path = osp.join('outputs', cfg_name)
     os.makedirs(log_path, exist_ok=True)
     try:
         import sys, time
-        sys.stdout = Logger(osp.join(log_path, f'DINOv3_Extract_{opt.eval.dataset}_{time.asctime()}.log'))
+        sys.stdout = Logger(osp.join(log_path, f"DINOv3_Extract_{opt.eval.dataset}_{time.strftime('%Y%m%d_%H%M%S')}.log"))
     except Exception:
         pass
 
@@ -69,7 +77,7 @@ def main():
         return val_yaml if val_yaml is not None else default
 
     yaml_dino_model = getattr(opt.model, 'dino_model', None) if hasattr(opt, 'model') else None
-    model_name = pick(args.model_name, yaml_dino_model, 'dinov3_vits16')
+    model_name = pick(args.model_name, yaml_dino_model, 'dinov3_vith16plus')
     if yaml_dino_model and isinstance(yaml_dino_model, str) and not str(yaml_dino_model).startswith('dinov3_'):
         if args.model_name is None:
             print(f"[Warning] YAML model.dino_model='{yaml_dino_model}' is not a DINOv3 model, switched to default/CLI: {model_name}")
@@ -78,6 +86,8 @@ def main():
 
     yaml_num_c = getattr(opt.model, 'num_c', None) if hasattr(opt, 'model') else None
     yaml_vlad_cache = getattr(opt.model, 'vlad_cache_dir', None) if hasattr(opt, 'model') else None
+    yaml_save_dir = getattr(opt.model, 'save_dir', None) if hasattr(opt, 'model') else None
+    save_dir = pick(args.save_dir, yaml_save_dir, './feats')
     num_c = pick(args.num_c, yaml_num_c, 8)
     vlad_cache_dir = pick(args.vlad_cache_dir, yaml_vlad_cache, None)
     yaml_desc_layer = getattr(opt.model, 'desc_layer', None) if hasattr(opt, 'model') else None
@@ -92,7 +102,8 @@ def main():
     desc_facet = pick(args.desc_facet, yaml_desc_facet, 'token')
     yaml_use_cls = getattr(opt.model, 'use_cls', None) if hasattr(opt, 'model') else None
     use_cls = bool(args.use_cls or (yaml_use_cls is True))
-    print(f"[Config] model_name={model_name}, agg={agg_name}, num_c={num_c}, vlad_cache_dir={vlad_cache_dir}, desc_layers={desc_layers}, desc_facet={desc_facet}, use_cls={use_cls}")
+    local_dino_path = args.dinov3_local_path if (args.dinov3_local_path and osp.isdir(args.dinov3_local_path)) else None
+    print(f"[Config] model_name={model_name}, agg={agg_name}, num_c={num_c}, save_dir={save_dir}, local_dino_path={local_dino_path}, desc_layers={desc_layers}, desc_facet={desc_facet}, use_cls={use_cls}")
 
     agg_kwargs = {}
     if str(agg_name).lower() == 'vlad':
@@ -110,7 +121,7 @@ def main():
     query_loader, gall_loader = build_dataloaders(opt, sat_mode=sat_mode, S2D=args.S2D)
     extractor = Dinov3Extractor(
         model_name=model_name,
-        dinov3_local_path=args.dinov3_local_path,
+        dinov3_local_path=local_dino_path,
         weights=args.weights,
         device=run_device,
         aggregator=aggregator,
@@ -123,16 +134,14 @@ def main():
     gall_feats_dict, gid, gall_name = extractor.extract_loader(gall_loader)
     print(f'==> Extracting query features (Layers: {extractor.desc_layers})...')
     query_feats_dict, qid, query_name = extractor.extract_loader(query_loader)
-    print(HOME)
-    print(args.save_dir)
-    print(model_name)
+    print(f"save_dir: {save_dir}, model_name: {model_name}")
 
     gall_view = 'sat' if not args.S2D else 'dro'
     query_view = 'dro' if not args.S2D else 'sat'
 
     for layer_idx in gall_feats_dict.keys():
         print(f"--- Processing Layer {layer_idx} ---")
-        savedir = osp.join(HOME, args.save_dir, model_name, str(layer_idx))
+        savedir = osp.join(save_dir, model_name, str(layer_idx))
         os.makedirs(savedir, exist_ok=True)
         gall_feat = gall_feats_dict[layer_idx]
         query_feat = query_feats_dict[layer_idx]

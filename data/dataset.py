@@ -8,13 +8,36 @@ import matplotlib.pyplot as plt
 import json
 import os, re
 import os.path as osp
-import cv2
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 from utils.transform import build_transform 
 from utils.utils import DATASET
 from collections import defaultdict
 
 HOME = osp.expanduser('~')
-        
+
+
+def _resolve_path(path_str: str) -> str:
+    if not path_str:
+        return os.getcwd()
+    if osp.isabs(path_str) or osp.exists(path_str):
+        return path_str
+    cwd_path = osp.join(os.getcwd(), path_str)
+    if osp.exists(cwd_path):
+        return cwd_path
+    home_path = osp.join(HOME, path_str)
+    if osp.exists(home_path):
+        return home_path
+    return cwd_path
+
+
+def _parse_scene_id(name) -> int:
+    first = str(name).replace('\\', '/').split('/')[0]
+    return int(first.split('.')[0])
+
+
 def get_data(path):
     data = {}
     for root, dirs, files in os.walk(path, topdown=False):
@@ -31,27 +54,30 @@ class U1652_Image_D2S(data.Dataset):
         super().__init__()
         self.transforms = build_transform(transform)
 
-        if 'train' in data_path: 
+        if 'train' in data_path.replace('\\', '/').lower(): 
             img_dir = 'drone' if mode == 'dro' else 'satellite' 
         else:
             img_dir = 'query_drone' if mode == 'dro' else 'gallery_satellite'
         
         self.mode = mode
-        self.img_dir = osp.join(HOME, data_path, img_dir)
+        self.img_dir = _resolve_path(osp.join(data_path, img_dir))
         self.file_list = []
-        for scene_name in os.listdir(self.img_dir):
-            for file in os.listdir(osp.join(self.img_dir, scene_name)):
+        for scene_name in sorted(os.listdir(self.img_dir)):
+            scene_dir = osp.join(self.img_dir, scene_name)
+            if not osp.isdir(scene_dir):
+                continue
+            for file in sorted(os.listdir(scene_dir)):
                 file_path = osp.join(scene_name, file)
                 self.file_list.append(file_path)
             
     def __getitem__(self, index):
         filename = self.file_list[index]
         file_path = osp.join(self.img_dir, filename)
-        scene_name = int(filename.split('/')[0])
+        scene_name = _parse_scene_id(filename)
 
-        img = Image.open(file_path)
+        img = Image.open(file_path).convert('RGB')
         img_trans = self.transforms(img)
-        data = dict(x=img_trans, y=scene_name, name=filename, mode=self.mode)
+        data = dict(x=img_trans, y=scene_name, name=filename.replace('\\', '/'), mode=self.mode)
 
         return data 
 
@@ -66,30 +92,33 @@ class U1652_Image_S2D(data.Dataset):
 
         img_dir = 'gallery_drone' if mode == 'dro' else 'query_satellite' 
         self.mode = mode
-        self.img_dir = osp.join(HOME, data_path, img_dir)
+        self.img_dir = _resolve_path(osp.join(data_path, img_dir))
         self.file_list = []
-        for scene_name in os.listdir(self.img_dir):
-            for file in os.listdir(osp.join(self.img_dir, scene_name)):
+        for scene_name in sorted(os.listdir(self.img_dir)):
+            scene_dir = osp.join(self.img_dir, scene_name)
+            if not osp.isdir(scene_dir):
+                continue
+            for file in sorted(os.listdir(scene_dir)):
                 file_path = osp.join(scene_name, file)
                 self.file_list.append(file_path)
             
     def __getitem__(self, index):
         filename = self.file_list[index]
         file_path = osp.join(self.img_dir, filename)
-        scene_name = int(filename.split('/')[0])
+        scene_name = _parse_scene_id(filename)
 
-        img = Image.open(file_path)
+        img = Image.open(file_path).convert('RGB')
         img_trans = self.transforms(img).unsqueeze(0)
-        data = dict(x=img_trans, y=scene_name, name=filename, mode=self.mode)
+        data = dict(x=img_trans, y=scene_name, name=filename.replace('\\', '/'), mode=self.mode)
         return data 
 
     def __len__(self):
         return len(self.file_list)
     
 def load_feat(data_dir, view):
-    feat = torch.load(osp.join(data_dir, f'{view}_feat')).to("cpu")
-    gid = torch.load(osp.join(data_dir, f'{view}_id')).to("cpu")
-    name = torch.load(osp.join(data_dir, f'{view}_name'))
+    feat = torch.load(osp.join(data_dir, f'{view}_feat'), map_location='cpu', weights_only=False).to("cpu")
+    gid = torch.load(osp.join(data_dir, f'{view}_id'), map_location='cpu', weights_only=False).to("cpu")
+    name = torch.load(osp.join(data_dir, f'{view}_name'), map_location='cpu', weights_only=False)
     return feat, gid, name
 
 @DATASET.register 
@@ -97,11 +126,11 @@ class Feat_Single(data.Dataset):
     def __init__(self, data_path, mode='sat', **opt):
         super().__init__()
         feat = opt['feat']
-        self.feat_dir = osp.join(HOME, data_path, feat)
+        self.feat_dir = _resolve_path(osp.join(data_path, feat) if data_path else feat)
         
         if mode == 'sat_160k': 
             img_dir = 'gallery_satellite'
-            self.img_dir = osp.join(HOME, data_path, img_dir)
+            self.img_dir = _resolve_path(osp.join(data_path, img_dir) if data_path else img_dir)
             feat_160k, ids_160k, names_160k = load_feat(self.feat_dir, mode)
             feat_sat, ids_sat, names_sat = load_feat(self.feat_dir, 'sat')
 
@@ -114,19 +143,19 @@ class Feat_Single(data.Dataset):
             img_dir = 'query_drone'
             with open('trainOnTest.txt', 'r') as f:
                 train_list = [int(x.strip()) for x in f.readlines()]
-            self.img_dir = osp.join(HOME, data_path, img_dir)
+            self.img_dir = _resolve_path(osp.join(data_path, img_dir) if data_path else img_dir)
             feat, ids, names = load_feat(self.feat_dir, 'dro')
             self.mode = mode
 
         else: 
             img_dir = 'query_drone' if mode == 'dro' else 'gallery_satellite'
-            self.img_dir = osp.join(HOME, data_path, img_dir)
+            self.img_dir = _resolve_path(osp.join(data_path, img_dir) if data_path else img_dir)
             feat, ids, names = load_feat(self.feat_dir, mode)
             self.mode = mode
 
         self.file_list = []
         for fea, id, name  in zip(feat, ids, names):
-            id = id.item() if opt['remove_junk'] else int(name.split('.')[0].split('/')[0])
+            id = id.item() if opt.get('remove_junk', True) else _parse_scene_id(name)
             if 'dro_split' in self.mode and id in train_list:
                 continue
             self.file_list.append({'feat':fea, 'id': id, 'name':name})
@@ -147,15 +176,16 @@ class Feat_Single(data.Dataset):
 class U1652_Random_drone(data.Dataset):
     def __init__(self, data_path, **opt):
         super().__init__()
-        if data_path.split('/')[-1] == 'train':
+        norm_dp = data_path.replace('\\', '/').rstrip('/') if data_path else ''
+        if norm_dp.split('/')[-1] == 'train':
             dro_path, sat_path = 'drone', 'satellite'
         else:
             dro_path, sat_path = 'query_drone', 'gallery_satellite'
         feat = opt['feat']
 
-        self.sat_dir = osp.join(HOME, data_path, sat_path)
-        self.dro_dir = osp.join(HOME, data_path, dro_path)
-        self.feat_dir = osp.join(HOME, data_path, feat)
+        self.sat_dir = _resolve_path(osp.join(data_path, sat_path) if data_path else sat_path)
+        self.dro_dir = _resolve_path(osp.join(data_path, dro_path) if data_path else dro_path)
+        self.feat_dir = _resolve_path(osp.join(data_path, feat) if data_path else feat)
         self.dro_num = opt['dro_num']
         gall_feat, gid, gall_name = load_feat(self.feat_dir, 'sat')
         que_feat, qid, que_name = load_feat(self.feat_dir, 'dro')
@@ -164,14 +194,14 @@ class U1652_Random_drone(data.Dataset):
         self.sat_id_list = []
 
         for fea, id, name  in zip(gall_feat, gid, gall_name):
-            id = id.item() if opt['remove_junk'] else int(name.split('/')[0])
-            name = id if name is None else name
+            id = id.item() if opt.get('remove_junk', False) else _parse_scene_id(name)
+            name = str(id) if name is None else name
             self.sat_list.append({'feat':fea, 'id': id, 'name':name})
             self.sat_id_list.append(id)
             
         for fea, id, name  in zip(que_feat, qid, que_name):
-            id = id.item() if opt['remove_junk'] else int(name.split('/')[0])
-            name = id if name is None else name
+            id = id.item() if opt.get('remove_junk', False) else _parse_scene_id(name)
+            name = str(id) if name is None else name
             self.dro_dict[id].append({'feat':fea, 'name':name})
 
         self.dro_id_list = list(self.dro_dict.keys())
