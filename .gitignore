@@ -13,14 +13,19 @@ outputs/**/*.log
 # Nested upstream clone (clone separately via git clone https://github.com/facebookresearch/dinov3.git)
 dinov3/
 
-# Large raw datasets & pre-extracted features (upload via Git LFS or GitHub Releases)
+# Large raw datasets & pre-extracted features (upload via GitHub Releases)
 data/University-Release/
 feats/
 feats_test/
 feats_test_s2d/
+outputs_official/
+outputs_self_trained/
+_exp_b1_split/
+_release_assets/
 *.t
 *.pth
 *.pt
+*.zip
 
 # OS / editor files
 .DS_Store

@@ -129,24 +129,35 @@ class CycleAELoss(nn.Module):
         loss_cyc_B = self.lambda_B * self.cycle_fn(fake_BAB, norm_tgt) if fake_BAB is not None else sim_mat.new_tensor(0.0)
         loss_feat = self.feat_w * self.fea_cyc_fn(enc_ba, enc_b.detach()) if enc_ba is not None else sim_mat.new_tensor(0.0)
 
-        # 2. OTCA: Sinkhorn curriculum soft pseudo-label bidirectional distillation
-        # Keep teacher temperature strictly sharper than student (1 / logit_scale)
-        # while preserving the config's eps annealing ratio (sinkhorn_eps_start -> end).
+        # 2. OTCA: Z-scored, confidence-gated Sinkhorn bidirectional soft distillation.
+        # Real DINOv3 GeM features lie in a narrow cone (raw sim ~0.988 +/- 0.004).
+        # Z-scoring inside Sinkhorn breaks the narrow cone using the exact config
+        # schedule (sinkhorn_eps_start=0.20 -> sinkhorn_eps_end=0.05), while gating
+        # distillation to confident rows (max prob > pseudo_thr) prevents flat
+        # uniform targets from collapsing cosine similarities.
         eps = self._current_eps(args)
-        tau_student = 1.0 / logit_scale_exp.detach()
-        eps_ot = (eps / max(self.sinkhorn_eps_start, 1e-4)) * (0.80 * tau_student)
         with torch.no_grad():
-            log_Q = log_sinkhorn(sim_mat_mean.detach(), eps=eps_ot, iters=self.sinkhorn_iters)
+            s_det = sim_mat_mean.detach()
+            z_sim = (s_det - s_det.mean()) / s_det.std().clamp(min=1e-4)
+            log_Q = log_sinkhorn(z_sim, eps=eps, iters=self.sinkhorn_iters)
             P_s2d = F.softmax(log_Q, dim=-1)
             P_d2s = F.softmax(log_Q.T, dim=-1)
-            p_max = 0.5 * (P_s2d.max(dim=-1).values.mean().item() + P_d2s.max(dim=-1).values.mean().item())
+            p_max_1 = P_s2d.max(dim=-1).values
+            p_max_2 = P_d2s.max(dim=-1).values
+            conf_1 = p_max_1 > self.thr
+            conf_2 = p_max_2 > self.thr
+            p_max = 0.5 * (p_max_1.mean().item() + p_max_2.mean().item())
 
-        log_pred_s2d = F.log_softmax(logit_scale_exp * sim_mat_mean, dim=-1)
-        log_pred_d2s = F.log_softmax(logit_scale_exp * sim_mat_mean.T, dim=-1)
-        loss_distill = 0.5 * (
-            -(P_s2d * log_pred_s2d).sum(dim=-1).mean()
-            - (P_d2s * log_pred_d2s).sum(dim=-1).mean()
-        )
+        ld_terms = []
+        if conf_1.any():
+            ld_terms.append(
+                -(P_s2d[conf_1] * F.log_softmax(logit_scale_exp * sim_mat_mean[conf_1], dim=-1)).sum(dim=-1).mean()
+            )
+        if conf_2.any():
+            ld_terms.append(
+                -(P_d2s[conf_2] * F.log_softmax(logit_scale_exp * sim_mat_mean.T[conf_2], dim=-1)).sum(dim=-1).mean()
+            )
+        loss_distill = sum(ld_terms) / len(ld_terms) if ld_terms else sim_mat_mean.new_tensor(0.0)
 
         # 3. DAMO: Mutual-NN reliability-filtered InfoNCE
         score_raw, retri_idx = sim_mat_mean.max(dim=-1)
@@ -160,29 +171,42 @@ class CycleAELoss(nn.Module):
         mutual_mask = (retri_idx_T[retri_idx] == arange_m)
         mutual_mask_T = (retri_idx[retri_idx_T] == arange_n)
 
-        if self.mutual_match and mutual_mask.sum() > 10 and mutual_mask_T.sum() > 10:
-            sel_mat = sim_mat_mean[mutual_mask]
-            if self.keep_neg:
-                sel_mat_T = sim_mat_mean.T[mutual_mask_T]
-                gt_mask_sel = gt_mask[mutual_mask]
+        if self.mutual_match:
+            if mutual_mask.sum() > 10 and mutual_mask_T.sum() > 10:
+                sel_mat = sim_mat_mean[mutual_mask]
+                if self.keep_neg:
+                    sel_mat_T = sim_mat_mean.T[mutual_mask_T]
+                    gt_mask_sel = gt_mask[mutual_mask]
+                else:
+                    sel_mat_T = sel_mat.T[mutual_mask_T]
+                    sel_mat = sel_mat_T.T
+                    gt_mask_sel = (gt_mask[mutual_mask].T)[mutual_mask_T].T
+                score, sel_idx = sel_mat.max(dim=-1)
+                score_T, sel_idx_T = sel_mat_T.max(dim=-1)
+
+                keep1 = score > self.thr
+                keep2 = score_T > self.thr
+                sel_mat_f, labels1 = sel_mat[keep1], sel_idx[keep1]
+                sel_mat_T_f, labels2 = sel_mat_T[keep2], sel_idx_T[keep2]
+                loss_pseudo = filter_InfoNCE(sel_mat_f, sel_mat_T_f, logit_scale_exp, self.loss_function, labels1, labels2)
             else:
-                sel_mat_T = sel_mat.T[mutual_mask_T]
-                sel_mat = sel_mat_T.T
-                gt_mask_sel = (gt_mask[mutual_mask].T)[mutual_mask_T].T
-            score, sel_idx = sel_mat.max(dim=-1)
-            score_T, sel_idx_T = sel_mat_T.max(dim=-1)
+                # Do NOT fall back to unverified full-batch nearest neighbors when mutual matching
+                # has too few pairs — let OTCA distillation and reconstruction stabilize first.
+                loss_pseudo = sim_mat_mean.new_tensor(0.0)
+                keep1 = None
+                gt_mask_sel = None
+                labels1 = None
         else:
             sel_mat, sel_mat_T = sim_mat_mean, sim_mat_mean.T
             score, sel_idx = score_raw, retri_idx
             score_T, sel_idx_T = score_T_raw, retri_idx_T
             gt_mask_sel = gt_mask
 
-        keep1 = score > self.thr
-        keep2 = score_T > self.thr
-        sel_mat_f, labels1 = sel_mat[keep1], sel_idx[keep1]
-        sel_mat_T_f, labels2 = sel_mat_T[keep2], sel_idx_T[keep2]
-
-        loss_pseudo = filter_InfoNCE(sel_mat_f, sel_mat_T_f, logit_scale_exp, self.loss_function, labels1, labels2)
+            keep1 = score > self.thr
+            keep2 = score_T > self.thr
+            sel_mat_f, labels1 = sel_mat[keep1], sel_idx[keep1]
+            sel_mat_T_f, labels2 = sel_mat_T[keep2], sel_idx_T[keep2]
+            loss_pseudo = filter_InfoNCE(sel_mat_f, sel_mat_T_f, logit_scale_exp, self.loss_function, labels1, labels2)
 
         # 4. MoE load-balancing auxiliary loss
         aux_loss = data.get('aux_loss', sim_mat.new_tensor(0.0))
@@ -192,8 +216,8 @@ class CycleAELoss(nn.Module):
 
         # Compute pseudo-label accuracy strictly for monitoring (does not affect gradients)
         with torch.no_grad():
-            n_matched = int(keep1.sum().item())
-            if n_matched > 0:
+            n_matched = int(keep1.sum().item()) if keep1 is not None else 0
+            if n_matched > 0 and gt_mask_sel is not None and labels1 is not None:
                 gt_has_pair = gt_mask_sel[keep1].any(dim=-1)
                 if gt_has_pair.any():
                     _, gt_idx = gt_mask_sel[keep1].max(dim=-1)

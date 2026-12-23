@@ -116,9 +116,10 @@ def parse():
     parser.add_argument('--lr', type=float, default=1e-3)
     parser.add_argument('--weight_decay', type=float, default=1e-4)
     parser.add_argument('--recon_w', type=float, default=1.0)
-    parser.add_argument('--cos_w', type=float, default=0.5)
+    parser.add_argument('--cos_w', type=float, default=0.0)
     parser.add_argument('--ortho_w', type=float, default=1.0)
     parser.add_argument('--indep_w', type=float, default=0.1)
+    parser.add_argument('--ica_w', type=float, default=0.05)
     parser.add_argument('--sat_ratio', type=float, default=0.5, help='Fraction of satellite samples per balanced batch')
     parser.add_argument('--eval_every', type=int, default=10)
     parser.add_argument('--save_path', default='./outputs/base_stream2/isms_model_26_28.pth', type=str)
@@ -162,7 +163,7 @@ def main():
     dro_pool = dro_train.to(device)
 
     isms = ISMS(input_dim=input_dim, latent_dim=args.latent_dim).to(device)
-    criterion = ISMSLoss(recon_w=args.recon_w, cos_w=args.cos_w, ortho_w=args.ortho_w, indep_w=args.indep_w)
+    criterion = ISMSLoss(recon_w=args.recon_w, cos_w=args.cos_w, ortho_w=args.ortho_w, indep_w=args.indep_w, ica_w=args.ica_w)
     optimizer = torch.optim.AdamW(isms.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
 

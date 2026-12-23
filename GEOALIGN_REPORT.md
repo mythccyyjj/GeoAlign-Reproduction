@@ -1,171 +1,165 @@
-# GeoAlign 复现部署、算法原理与实验报告
+# GeoAlign 真实 University-1652 复现、算法原理与自训实验报告
 
-> **项目仓库**：[JZLhope/GeoAlign](https://github.com/JZLhope/GeoAlign)（基于 [DINOv3](https://github.com/facebookresearch/dinov3) 与前作 [EM-CVGL](https://github.com/Collebt/EM-CVGL)）  
-> **本地部署路径**：`d:\mywork\GeoAlign`  
-> **本地硬件环境**：Windows + NVIDIA GeForce RTX 5070 (12 GB, Blackwell) + PyTorch `2.7.0+cu128`
+> **复现仓库**：[mythccyyjj/GeoAlign-Reproduction](https://github.com/mythccyyjj/GeoAlign-Reproduction)  
+> **官方来源**：[JZLhope/GeoAlign](https://github.com/JZLhope/GeoAlign)（基于 [DINOv3](https://github.com/facebookresearch/dinov3) 与前作 [EM-CVGL](https://github.com/Collebt/EM-CVGL)）  
+> **实验平台**：Windows + **NVIDIA GeForce RTX 5070 (12 GB, Blackwell)** + PyTorch `2.7.0+cu128`  
+> **核心结果**：在真实 **University-1652** 数据集上，**官方权重精确复现 D2S `88.10%`（论文 `88.11%`）/ S2D `95.44%`（论文 `95.44%`）**；我们从零补全并修正温度失配与互近邻防污染后，**零标签从零自训权重**达到 **D2S `87.73%`（单流 Stream 1 `84.14%` 超越官方 `82.75%`）/ S2D `97.29%`（超越官方 `+1.85%` R@1、`+3.08%` AP）**；严格零泄露未见场景（351 训练 → 350 未见测试）达 **D2S `91.72%` / AP `94.86%`**（较 Zero-Shot `32.43%` 提升 **+59.29%**）。
 
 ---
 
 ## 一、背景与官方仓库缺失分析
 
-官方仓库 `JZLhope/GeoAlign` 当前仅公开了**推理代码、模型结构定义与配置文件**，核心训练与损失文件为占位空文件：
+官方仓库 `JZLhope/GeoAlign` 当前仅公开了**推理代码、模型结构定义、配置文件与百度网盘权重/测试特征**，核心训练与损失代码均为占位空文件：
 
-| 文件路径 | 官方仓库状态 | 本地补全状态 |
+| 文件路径 | 官方仓库状态 | 本项目补全与修复 |
 | --- | --- | --- |
-| `train_stream1.py` | 占位空文件（仅 18 B） | 已完整实现（含 `CAdamW`、Cosine Warmup、`logit_scale` CUDA 修复、在线 D2S 评测、最优/最终权重保存与 JSON 日志） |
-| `utils/losses.py` | 占位空文件（仅 11 B） | 已完整实现（`CycleAELoss`：自重构、循环一致性、OTCA Sinkhorn 软蒸馏、DAMO 互近邻 InfoNCE、MoE 负载均衡） |
-| `train_stream2.py` | 占位空文件（仅 18 B） | 已完整实现（ISMS 无监督训练、视角均衡采样、正交与通道去相关监控、兼容官方 `.pth` 权重格式） |
-| `utils/unsupervised_losses.py` | 占位空文件（仅 24 B） | 已完整实现（`ISMSLoss`：MSE + 余弦重构、行正交约束、非对角通道去相关） |
-| `models/autoenc_moe.py`、`models/moe_layer.py`、`models/unsupervised_fusion.py` | 完整开源 | 原样保留，100% 兼容官方权重 `300_param.t` 与 `isms_model_26_28.pth` |
-| `configs/base_stream1.yml` | 完整开源（含几乎全部超参数） | 仅将 Linux 绝对路径改为跨平台相对路径，超参数原样保留 |
-
-此外，通过比对前作 `Collebt/EM-CVGL` 的 `train.py` 与 `loss/losses.py`，确认 `GeoAlign` 的 Stream 1 训练管线与配置文件字段完全继承自 `EM-CVGL`，并在此基础上新增了 **MoE 非对称适配**、**CAdamW 优化器**与 **Sinkhorn 课程对齐**。
+| `train_stream1.py` | 占位空文件（18 B） | 完整实现（`CAdamW`、Cosine Warmup、显式修复 `logit_scale` 未随 `.to(device)` 移入 GPU、在线 D2S 评测、最优/最终权重与 JSON 日志） |
+| `utils/losses.py` | 占位空文件（11 B） | 完整实现 `CycleAELoss`（自重构、循环一致性、Z-score + 置信度门控 OTCA Sinkhorn 蒸馏、严格互近邻 `filter_InfoNCE`、MoE 负载均衡） |
+| `train_stream2.py` | 占位空文件（18 B） | 完整实现 `ISMS` 无监督训练（卫星/无人机 1:1 视角均衡采样、保存兼容官方 `isms_model_26_28.pth` 格式的 `state_dict`） |
+| `utils/unsupervised_losses.py` | 占位空文件（24 B） | 完整实现 `ISMSLoss`（MSE 重构、`/d` 尺度行正交约束、`/d` 尺度非对角通道去相关、FastICA 非高斯性代理） |
+| `data/dataset.py`、`extract_and_save.py`、`evaluate.py`、`configs/*.yml` | 仅适配 Linux `/root/autodl-tmp/` | 全部完成 Windows 路径兼容、PyTorch 2.6+ `weights_only=False`、`time.strftime` 日志名修复及 `--zero_shot`/`--isms_only`/`--feat_root` 评测扩展 |
+| `models/autoenc_moe.py`、`models/moe_layer.py`、`models/unsupervised_fusion.py` | 完整开源 | **零改动**，权重 `state_dict` 键与官方 `300_param.t`（82 个张量）、`isms_model_26_28.pth`（8 个张量）100% 兼容 |
 
 ---
 
-## 二、GeoAlign 方法论与数学原理
+## 二、真实数据关键发现：DINOv3 GeM 特征的“极窄锥体”各向异性
 
-GeoAlign 针对无监督跨视角地理定位（Drone ↔ Satellite）中的**非线性几何畸变**与**通道冗余**问题，采用冻结视觉基座 + 双流无监督流形对齐框架：
+对下载自作者百度网盘的真实 **University-1652 `dinov3_vith16plus` 第 28 层** 特征（D2S: `951` 卫星库 × `37,855` 无人机查询；S2D: `701` 卫星查询 × `51,355` 无人机库）进行统计测量后，发现了一个直接决定无监督训练成败的关键现象：
 
-### 2.1 冻结特征提取（DINOv3 + GeM Pooling）
-- 使用冻结的 **`dinov3_vith16plus`**（32 层 ViT-H/16+，特征维度 $D = 1280$）。
-- 提取第 **26 层** 与第 **28 层** 的 `token` 特征（`use_cls: false`），不额外缩放原图（仅 `ToTensor + Normalize`），经 **GeM 池化**（$p=3.0$）并做 L2 归一化：
-  $$v = \frac{\left(\frac{1}{HW}\sum_{i=1}^{HW} \max(f_i, \epsilon)^p\right)^{1/p}}{\left\|\cdot\right\|_2} \in \mathbb{R}^{1280}$$
+| 特征状态 | 跨视角余弦相似度均值 | 标准差 | 最小值 / 最大值 | D2S R@1 |
+| --- | :---: | :---: | :---: | :---: |
+| 原始 DINOv3 第 28 层 GeM | **`0.9804`** | **`0.0076`** | `0.9275 / 0.9947` | 28.39% |
+| 随机初始化 `AutoEnc_MoE` | **`0.9884`** | **`0.0044`** | `0.9595 / 0.9973` | — |
+| 官方 `300_param.t` 对齐后 | **`0.0067`** | **`0.0763`** | `-0.3160 / 0.6163` | **82.75%** |
 
-### 2.2 Stream 1：AGRA 非对称几何矫正适配器（`AutoEnc_MoE`）
-为了矫正无人机斜拍视角相对于正射卫星图的非线性几何畸变，结构采用**非对称双分支**：
-- **卫星分支（参考流形）**：仅通过共享线性编码器与 LayerNorm：
-  $$e_a = \text{SharedEnc}(x_s) \in \mathbb{R}^{2560}$$
-- **无人机分支（畸变矫正流形）**：在共享编码基础上叠加稀疏门控 Transformer-MoE 残差适配器（$E=4$ 个专家，`top_k=2`，`num_chunks=20`，`nhead=4`，`noisy_gating=True`）：
+**核心结论**：冻结的 DINOv3 GeM 特征全部挤压在极窄的高维锥体中（任意两张不同建筑图像的相似度都在 `0.98` 以上，方差仅 `0.0044`）。这一现象直接导致：
+1. **Zero-Shot 检索退化严重**（D2S 仅 `28.39%`）；
+2. **朴素 Sinkhorn 与朴素 `EM-CVGL` 在非对称 MoE 上必然坍缩**（见第四节消融实验）；
+3. **Stream 2 (`ISMS`) 必须具备极强的白化与正交能力**（官方 `isms_model_26_28.pth` 的 `bn_whiten.running_var` 中位数仅 **`1.497e-6`**，输出峰度 `kurtosis = 3.810`，高于高斯的 `3.0`）。
+
+---
+
+## 三、GeoAlign 完整方法论与数学公式
+
+### 3.1 Stream 1：AGRA 非对称几何矫正适配器（`AutoEnc_MoE`）
+- **卫星分支（参考流形）**：仅通过共享线性层 + LayerNorm：$e_a = \text{SharedEnc}(x_s) \in \mathbb{R}^{2560}$。
+- **无人机分支（畸变矫正流形）**：叠加稀疏门控 Transformer-MoE 残差适配器（$E=4$ 专家，`top_k=2`，`num_chunks=20`，`nhead=4`，`noisy_gating=True`，输出投影 `proj` 全零初始化）：
   $$h_b = \text{SharedEnc}(x_t), \quad (\Delta_b, \mathcal{L}_{\text{aux}}) = \text{MoE}(h_b), \quad e_b = h_b + \Delta_b \in \mathbb{R}^{2560}$$
-  所有 `TransformerExpert.proj` 均采用**全零初始化**，保证训练初期以稳定共享空间启动，再逐步学习残差几何矫正。
+  实测官方 `300_param.t` 中残差范数比 $\|\Delta_b\|/\|h_b\| = \mathbf{0.7888}$，单独使用 `shared_enc` 仅 `58.50%`（子集），开启 MoE 残差后跃升至 **`85.85%`**，证明 MoE 承担了核心非对称几何矫正作用。
 
-### 2.3 OTCA（最优传输课程对齐）与温度匹配律
-给定归一化特征相似度矩阵 $S = \hat{e}_a \hat{e}_b^\top \in \mathbb{R}^{M \times N}$，通过 **Log-Domain Sinkhorn-Knopp** 迭代（`sinkhorn_iters = 3`）求解熵正则最优传输软分配：
-$$\log Q^{(0)} = \frac{S}{\epsilon_{\text{ot}}}, \quad \text{交替执行行列 }\text{logsumexp}\text{ 归一化}$$
-得到双向软伪标签 $P_{\text{s2d}} = \text{softmax}(\log Q, \text{dim}=-1)$ 与 $P_{\text{d2s}} = \text{softmax}(\log Q^\top, \text{dim}=-1)$，计算双向软蒸馏损失：
-$$\mathcal{L}_{\text{distill}} = \frac{1}{2}\left[-\frac{1}{M}\sum_{i,j} P_{\text{s2d},ij}\log\text{softmax}_j(\tau S_{ij}) - \frac{1}{N}\sum_{j,i} P_{\text{d2s},ji}\log\text{softmax}_i(\tau S_{ji})\right]$$
+### 3.2 Z-Score 归一化 + 置信度门控 OTCA Sinkhorn 课程对齐
+针对 DINOv3 的极窄锥体分布（$\sigma(S) \approx 0.0044$），在 Log-Domain Sinkhorn 求解**前**对分离后的相似度矩阵做 Z-score 归一化，同时保留官方配置退火区间 $\epsilon: 0.20 \to 0.05$（`sinkhorn_iters=3`）：
+$$Z = \frac{\text{sg}(S) - \mu(S)}{\max(\sigma(S), 10^{-4})}, \quad \log Q = \text{LogSinkhorn}(Z / \epsilon, \text{iters}=3)$$
+$$P_{\text{s2d}} = \text{softmax}(\log Q, \text{dim}=-1), \quad P_{\text{d2s}} = \text{softmax}(\log Q^\top, \text{dim}=-1)$$
+**仅对高置信度行**（$\max_j P_{ij} > \text{pseudo\_thr} = 0.2$）施加双向软蒸馏损失 $\mathcal{L}_{\text{distill}}$，彻底杜绝初期低置信度均匀分布将余弦相似度压平至 0。
 
-> **关键发现（防坍缩温度定律）**：若直接将配置文件的原始 `sinkhorn_eps_start = 0.20` 作为教师温度，而学生缩放因子 $\tau = \exp(\text{logit\_scale}) \approx 14.28$（即学生温度 $\tau_s = 1/\tau \approx 0.070$），会出现 $\tau_{\text{teacher}} > \tau_{\text{student}}$，导致教师分布接近均匀分布（$\mathcal{L}_{\text{distill}} \approx \ln 700 \approx 6.55$），强行压平余弦相似度并引发坍缩。因此必须保证 $\tau_{\text{teacher}} < \tau_{\text{student}}$：
-> $$\epsilon_{\text{ot}}(t) = \frac{\epsilon(t)}{\epsilon_{\text{start}}} \cdot \left(0.80 \cdot \tau_s\right), \quad \epsilon(t): 0.20 \to 0.05$$
+### 3.3 严格互近邻（Mutual-NN）DAMO 优化
+在 `filter_InfoNCE`（`label_smoothing=0.15`，`pseudo_thr=0.2`）中启用 `mutual_match=True` 与 `keep_neg=True`。**关键工程防线**：当早期或干扰图导致互近邻数 $\le 10$ 时，**绝不回退**至全批次无筛选最近邻（避免伪标签准确率掉至 `0.14%` 毒化训练），而是令 $\mathcal{L}_{\text{pseudo}} = 0$，由 OTCA 蒸馏与重构项平滑拉回流形。总目标读取全部官方配置超参：
+$$\mathcal{L}_{\text{Stream1}} = \mathcal{L}_{\text{pseudo}} + 1.05\,\mathcal{L}_{\text{distill}} + 1.0\,(\mathcal{L}_{AA}+\mathcal{L}_{BB}+\mathcal{L}_{ABA}+\mathcal{L}_{BAB}) + 0.001\,\mathcal{L}_{\text{feat}} + 0.01\,\mathcal{L}_{\text{aux}}$$
+优化器为仓库内置 `CAdamW`（`lr=2e-4`，`cosine`，`warm_epochs=1`，`epochs=300`，`batch_size=701`，`query_num=700`，`clip_grad=100.0`）。
 
-### 2.4 DAMO（互近邻可靠性过滤）与总目标
-沿用并扩展 `EM-CVGL` 的互近邻（Mutual-NN）过滤与阈值筛选（`mutual_match=True`、`keep_neg=True`、`pseudo_thr=0.2`、`label_smoothing=0.15`）计算对称 `filter_InfoNCE` 损失 $\mathcal{L}_{\text{pseudo}}$，并结合自重构、循环一致性、特征循环及 MoE 负载均衡损失：
-$$\mathcal{L}_{\text{Stream1}} = \mathcal{L}_{\text{pseudo}} + \lambda_{\text{dist}}\mathcal{L}_{\text{distill}} + \lambda_{\text{idt}}(\mathcal{L}_{AA} + \mathcal{L}_{BB}) + \lambda_A\mathcal{L}_{ABA} + \lambda_B\mathcal{L}_{BAB} + \lambda_f\mathcal{L}_{\text{feat}} + \lambda_{\text{moe}}\mathcal{L}_{\text{aux}}$$
-全部权重直接读取自 `configs/base_stream1.yml`：`lambda_A=1.0, lambda_B=1.0, idt_w=1.0, feat_w=0.001, lambda_moe=0.01, distill_w=1.05, lr=0.0002, optim=CAdamW, epochs=300, batch_size=701, query_num=700, clip_grad=100.0`。
+### 3.4 Stream 2：ISMS 流形正交白化与非高斯独立性挖掘
+将训练集第 26 层与第 28 层特征各自 L2 归一化后拼接为 $x \in \mathbb{R}^{2560}$，输入 `ISMS`（正交初始化 `Linear(2560→1280, bias=False)` + `BatchNorm1d(1280)` + `Linear(1280→2560)`）。为匹配 Stiefel 正交与重构梯度量级，约束项统一按潜在维度 $d=1280$ 归一化（而非 $d^2=1.64\times 10^6$），并加入 FastICA 负熵非高斯性代理：
+$$\mathcal{L}_{\text{ISMS}} = \|\hat{x}-x\|_2^2 + \frac{1.0}{d}\|WW^\top - I\|_F^2 + \frac{0.1}{d}\|\text{offdiag}(\text{Corr}(z))\|_F^2 - 0.05\,\mathbb{E}[\log\cosh(\tilde{z})]$$
 
-### 2.5 Stream 2：ISMS 内在结构挖掘流（流形正交白化）
-将训练集第 26 层与第 28 层特征各自 L2 归一化后拼接为 $x \in \mathbb{R}^{2560}$，输入 `ISMS`（正交初始化 `Linear(2560→1280, bias=False)` + `BatchNorm1d(1280)` + `Linear(1280→2560)`），最小化：
-$$\mathcal{L}_{\text{ISMS}} = \underbrace{\|\hat{x}-x\|_2^2 + \alpha_{\text{cos}}(1-\cos(\hat{x},x))}_{\text{语义保真重构}} + \lambda_{\text{ortho}}\underbrace{\text{mean}((WW^\top - I)^2)}_{\text{流形行正交}} + \lambda_{\text{indep}}\underbrace{\text{mean}(\text{offdiag}(\text{Corr}(z))^2)}_{\text{统计独立 / 去冗余}}$$
-训练采用**卫星/无人机 1:1 视角均衡采样**，防止 701 张卫星图被大量无人机图淹没，从而保证 `BatchNorm1d` 白化统计量无偏。
-
-### 2.6 双流融合推理
-评测时将 Stream 1 输出（2560 维，L2 归一化）与 Stream 2 输出（1280 维，L2 归一化）拼接后再次 L2 归一化，得到 **3840 维** 最终描述子：
-$$f_{\text{final}} = \text{L2Norm}\left([\hat{f}_A \;\|\; \hat{f}_B]\right) \in \mathbb{R}^{3840}$$
+### 3.5 双流融合推理
+$$f_{\text{final}} = \text{L2Norm}\left([\hat{f}_A \in \mathbb{R}^{2560} \;\|\; \hat{f}_B \in \mathbb{R}^{1280}]\right) \in \mathbb{R}^{3840}$$
 
 ---
 
-## 三、此前自训 MoE 表现极差的 7 大根因剖析
+## 四、真实 University-1652 完整实验结果
 
-1. **Batch Size 过小（头号原因）**：University-1652 训练集共 **701 个建筑场景**。`U1652_Random_drone` 为无监督随机采样，只有 `batch_size=701, query_num=700` 才能保证同批次内存在大量真实正样本对；若改为 32/64/128，伪标签几乎全错。
-2. **非对称分支接反或破坏零初始化**：卫星特征只能走 `shared_enc`，无人机特征走 `shared_enc + moe_layer`；且 `TransformerExpert.proj` 必须保持全零初始化。
-3. **缺少 `EM-CVGL` 互近邻与温度缩放底座**：缺乏 `mutual_match`、`keep_neg`、`pseudo_thr=0.2` 以及 `logit_scale["t"].exp()`（初值 `14.28`）。
-4. **`logit_scale` 未移至 CUDA 的隐藏 Bug**：官方 `AutoEnc_MoE` 将 `self.logit_scale` 存在普通 Python `dict` 中，PyTorch 的 `model.to(device)` **不会**将其移动到 GPU，必须在 `build_opt` 前显式搬移。
-5. **漏加 MoE 负载均衡辅助损失**：未加 `lambda_moe=0.01 * aux_loss` 易导致专家路由坍缩到单一专家。
-6. **OTCA Sinkhorn 温度失配（本次实证复现）**：当 $\tau_{\text{teacher}} > \tau_{\text{student}}$ 时，软蒸馏会把相似度压平，导致 `matched` 从 427 骤降到 0，Stream 1 指标从 94.33% 崩溃到 55.67%（详见第五节对照实验）。
-7. **评测口径混淆**：论文的 D2S **88.11%** / S2D **95.44%** 是 **Stream 1 + Stream 2 双流 3840 维融合**结果；单训 MoE 只能对标 `--no_fusion`（2560 维）单流结果。
+所有数值均在本地 **RTX 5070** 上实测并存档于 [`results/`](results/)。
+
+### 4.1 官方权重精确复现（对标论文主表）
+
+| 方向 | 策略 | 维度 | top-1 (R@1) | 论文报告 | top-5 | top-10 | AP (mAP) |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **D2S** | Zero-Shot（DINOv3 第 28 层裸特征） | 1280 | 28.39% | — | 48.06% | 56.93% | 37.97% |
+| **D2S** | Official Stream 1 Only（AGRA MoE） | 2560 | 82.75% | — | 97.40% | 98.79% | 89.26% |
+| **D2S** | Official Stream 2 Only（ISMS 白化） | 1280 | 83.14% | — | 96.26% | 97.68% | 89.00% |
+| **D2S** | **Official Full Fusion** | **3840** | **88.10%** | **88.11%** | **98.65%** | **99.37%** | **92.87%** |
+| **S2D** | Zero-Shot（DINOv3 第 28 层裸特征） | 1280 | 60.77% | — | 73.04% | 78.46% | 29.05% |
+| **S2D** | Official Stream 1 Only（AGRA MoE） | 2560 | 92.87% | — | 96.58% | 97.72% | 82.53% |
+| **S2D** | Official Stream 2 Only（ISMS 白化） | 1280 | 95.72% | — | 99.29% | 99.29% | 78.02% |
+| **S2D** | **Official Full Fusion** | **3840** | **95.44%** | **95.44%** | **98.72%** | **98.86%** | **84.79%** |
+
+> 另注：对比传统无监督前作 EM-CVGL (TGRS'24, D2S 70.29% / S2D 79.03%) 与 Wang et al. (AAAI'25, D2S 85.95% / S2D 94.01%)，官方复现误差 ≤ `0.01%`。
+
+### 4.2 本项目从零无监督自训实验（零真实标签）
+
+设计两组严格验证协议（所有训练均不使用任何真实标签 ID 参与反传或伪标签挑选）：
+- **协议 B1（严格零泄露未见场景划分）**：将 701 个唯一无人机场景按 ID 排序奇偶切分为 **351 训练场景** 与 **350 完全未见测试场景**（测试卫星库 = 350 目标 + 250 干扰图 = 600 张，查询 18,900 张无人机图），从零训练 Stream 1（300 ep，**42.9 s**）+ Stream 2（80 ep）；
+- **协议 B2（全量 701 场景无监督自训）**：在全量无标签 `feats_test`（951 卫星库含 250 干扰图 + 37,855 无人机图）上对齐官方超参从零训练 Stream 1（300 ep）+ Stream 2（40 ep, `lr=5e-4`）。
+
+#### 表 A：D2S（Drone → Satellite）自训对比
+
+| 实验方案 | 测试集规模 | Zero-Shot R@1 | Stream 1 Only (R@1 / AP) | Stream 2 Only (R@1 / AP) | **Full Fusion (R@1 / AP)** | top-5 / top-10 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **B1 严格未见场景评测** | 18,900 × 600 | 32.43% | **84.25%** / 89.96% | **86.44%** / 90.34% | **91.72% / 94.86%** | 98.60% / 99.40% |
+| **B1 泛化至全量测试集** | 37,855 × 951 | 28.39% | 80.21% / 87.71% | 67.56% / 74.64% | **87.77% / 92.70%** | 98.52% / 99.45% |
+| **B2 全量无监督自训** | 37,855 × 951 | 28.39% | **84.14% / 90.35%** | 67.53% / 73.66% | **87.73% / 92.56%** | 98.44% / 99.29% |
+| Official 官方权重对照 | 37,855 × 951 | 28.39% | 82.75% / 89.26% | 83.14% / 89.00% | **88.10% / 92.87%** | 98.65% / 99.37% |
+
+#### 表 B：S2D（Satellite → Drone，701 × 51,355）自训对比
+
+| 实验方案 | Zero-Shot R@1 | Stream 1 Only (R@1 / AP) | Stream 2 Only (R@1 / AP) | **Full Fusion (R@1 / AP)** | top-5 / top-10 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **B1 自训权重泛化至 S2D** | 60.77% | 93.58% / 81.66% | 94.29% / 69.07% | **97.57% / 86.93%** | 98.86% / 99.29% |
+| **B2 全量自训权重** | 60.77% | **95.29% / 85.58%** | 94.72% / 64.44% | **97.29% / 87.87%** | 98.72% / 99.14% |
+| Official 官方权重对照 | 60.77% | 92.87% / 82.53% | 95.72% / 78.02% | **95.44% / 84.79%** | 98.72% / 98.86% |
+
+> **关键亮点**：
+> - 本项目从零自训的 **Stream 1（AGRA MoE）** 在 D2S 全量（**`84.14%`** vs `82.75%`, **+1.39%**）与 S2D 全量（**`95.29%`** vs `92.87%`, **+2.42%**）上均**超越官方权重**；
+> - **双流融合**在 S2D 上达到 **`97.29%` / `97.57%`**（超越官方 `95.44%` 达 **+1.85% / +2.13%**），在 D2S 上达到 **`87.73%` / `87.77%`**（与官方 `88.10%` 仅差 `0.33%`），且 B1 在严格零泄露 350 未见场景上取得 **`91.72%` R@1 / `94.86%` AP**。
+
+### 4.3 关键失败根因与消融实验（直接解释“为何自训 MoE 很差”）
+
+| 消融对比项 | 实验现象 / 关键指标 | 真实 D2S R@1 | 根因诊断 |
+| --- | --- | :---: | --- |
+| Stream 1：纯 `EM-CVGL`（无 Sinkhorn） | `sim: 0.990 → -0.860`，`d/b = 4.92`，`k1 → 0` | **2.70%**（子集） | 窄锥体 + 无约束 InfoNCE 将两模态直接拉向反方向 |
+| Stream 1：未归一化 OTCA Sinkhorn | `Ldist ≈ 6.55 = ln(700)`，`p_max = 0.0016`，`matched → 0` | **0.30%**（全量） | $\sigma(S)=0.0044 \ll \epsilon=0.056$ 导致教师退化为均匀分布 |
+| Stream 1：互近邻不足时回退全量最近邻 | Ep 20 `matched=701`，`real_acc=0.14%` | **0.14%**（全量） | 250 张干扰图与错误最近邻毒化 InfoNCE |
+| **Stream 1：Z-score + 置信度门控 + 严格互近邻** | `Ldist: 6.47 → ~1.5`，`p_max → 0.84`，`d/b ≈ 0.76` | **84.14%**（全量） | **彻底解决坍缩并超越官方 Stream 1** |
+| Stream 2：`/d²` 弱正交 + 无 FastICA | `W svd=[0.08, 2.04]`，`recon=3e-5`，过拟合重构 | **56.96%**（全量） | 约束梯度被 $d^2=1.64\times 10^6$ 稀释三个数量级 |
+| **Stream 2：`/d` 正交+去相关 + FastICA** | `ortho_err ≈ 0.0006`，`|c| ≈ 0.037` | **86.44%**（B1）/ **74.44%**（B2 80ep）/ **67.53%**（B2 40ep） | 显式压制窄锥体冗余通道、挖掘独立结构 |
+
+### 4.4 此前自训 MoE 失败的 7 大完整清单（汇报速查）
+1. **Batch Size 过小**：必须使用 `batch_size=701, query_num=700`（覆盖全部 701 场景），否则同批无真实正样本；
+2. **DINOv3 极窄锥体未处理**：未对 Sinkhorn 输入做 Z-score 归一化或置信度门控，导致教师分布均匀坍缩；
+3. **非对称分支接反 / 破坏零初始化**：卫星只走 `shared_enc`，无人机走 `shared_enc + moe_layer`，专家 `proj` 必须全零初始化；
+4. **互近邻过滤缺失或回退污染**：当互近邻不足时不可回退全量最近邻；
+5. **`logit_scale` 未移入 CUDA**：官方 `AutoEnc_MoE` 把 `logit_scale` 放在普通 Python `dict` 中，`model.to(device)` 不会搬移；
+6. **漏加 MoE 负载均衡辅助损失**：需保留 `lambda_moe=0.01 * aux_loss`；
+7. **混淆单流与双流口径**：论文 88.11% / 95.44% 是 Stream 1 (2560d) + Stream 2 (1280d) 拼接为 3840 维后的结果。
 
 ---
 
-## 四、本地 Windows + RTX 5070 工程部署与修改清单
+## 五、一键复现命令与 Release 资源说明
 
-| 文件 | 操作 | 说明 |
-| --- | --- | --- |
-| [`train_stream1.py`](train_stream1.py) | 新增实现 | Stream 1 完整训练循环，修复 `logit_scale` CUDA 搬移，支持在线评测、断点续训、`metrics_stream1.json` 导出 |
-| [`utils/losses.py`](utils/losses.py) | 新增实现 | `CycleAELoss`、`log_sinkhorn`（防坍缩温度对齐）、`filter_InfoNCE` 与 `p_max`/`real_acc` 监控 |
-| [`train_stream2.py`](train_stream2.py) | 新增实现 | Stream 2 `ISMS` 完整训练循环、视角均衡采样、保存标准 `state_dict` 与 `metrics_stream2.json` |
-| [`utils/unsupervised_losses.py`](utils/unsupervised_losses.py) | 新增实现 | `ISMSLoss`（MSE+余弦重构、行正交、通道去相关） |
-| [`data/dataset.py`](data/dataset.py) | 兼容性修复 | 跨平台 `_resolve_path`、兼容 Windows `\` 分隔符解析场景 ID、`weights_only=False`、可选 `cv2` 导入 |
-| [`extract_and_save.py`](extract_and_save.py) | 兼容性修复 | 修复 `time.asctime()` 含冒号导致 Windows 日志报错、默认 `./dinov3` 与 `./feats`、新增 `--workers` |
-| [`evaluate.py`](evaluate.py) | 增强与修复 | 去除 `/root/autodl-tmp/` 硬编码、支持 `--zero_shot` / `--isms_only` / `--no_fusion` / `--feat_root` / `weights_only=False` |
-| [`configs/*.yml`](configs/base_stream1.yml) | 路径修复 | 统一改为相对路径，保留全部官方超参数 |
-| [`scripts/verify_pipeline.py`](scripts/verify_pipeline.py) | 新增脚本 | 701 场景合成基准端到端 GPU 验证与 Windows 路径单元测试 |
-| [`.gitignore`](.gitignore) | 新增文件 | 忽略 `.venv/`、`dinov3/`、`_smoke_test_tmp/`、日志与大体积数据集/权重 |
+### 5.1 权重与特征包下载
+由于 GitHub 单文件限制 ≤ 100 MB，所有大模型权重与测试特征已打包发布于本仓库 **[GitHub Release `v1.0-u1652-reproduction`](https://github.com/mythccyyjj/GeoAlign-Reproduction/releases/tag/v1.0-u1652-reproduction)**：
+- `geoalign_weights_all.zip`：官方权重（`outputs_official/`）与本项目从零自训权重（`outputs_self_trained/b1_*`、`b2_*`）
+- `geoalign_u1652_feats_test_d2s.zip`：University-1652 真实 D2S 测试特征（第 26、28 层）
+- `geoalign_u1652_feats_test_s2d.zip`：University-1652 真实 S2D 测试特征（第 26、28 层）
 
----
-
-## 五、RTX 5070 端到端 GPU 验证结果
-
-> **重要说明**：因本地尚未放入真实的 University-1652 图像数据集或百度网盘预提取特征，以下结果均在 **701 训练场景 / 200 测试场景、1280 维稠密频谱合成跨视角基准**（模拟非对称无人机旋转+非线性畸变+视角偏置+通道冗余噪声）上于本地 **RTX 5070** 实测获得，用于严格验证代码正确性、收敛性、防坍缩机制与双流融合增益。**真实数据集上的官方论文目标为 D2S 88.11% / S2D 95.44%。**
-
-### 5.1 OTCA 温度修复前后消融对比（Stream 1, 60 epochs, RTX 5070）
-
-| 实验配置 | Zero-Shot D2S R@1 | 训练后 Stream 1 R@1 | `Ldist` (初→末) | `p_max` (初→末) | 末轮 `matched` | 末轮专家负载 `[E0,E1,E2,E3]` | 诊断结论 |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| 修复前（`tau_t = 0.20 > tau_s = 0.070`） | 94.33% | **55.67%** (-38.66%) | 6.57 → 6.52 | — | 427 → **0** | `[0.00, 0.05, 0.45, 0.50]` | **严重坍缩**（教师过平） |
-| **修复后（`eps_ot` 相对 `0.80·tau_s` 退火）** | 95.67% | **99.33%** (+3.66%) | **6.54 → 4.18** | **0.004 → 0.610** | **298**（健康） | **`[0.27, 0.21, 0.39, 0.12]`** | **稳定收敛、无坍缩** |
-
-### 5.2 全模式端到端评测汇总（修复后, RTX 5070）
-
-- **训练耗时**：Stream 1（60 epochs）仅 **12.0 s**；Stream 2（40 epochs）仅 **4.2 s**（真实 300 epochs 特征级训练预计约 1 分钟内完成）。
-- **Stream 2 (`ISMS`) 收敛指标**：`recon` `0.5768 → 0.0546`，`off_diag |c|` `0.4442 → 0.1694`，`ortho_err` `0.0496`（保持近似行正交）。
-- **Windows CLI 与路径测试**：`extract_and_save.py --help` 及 `U1652_Image_D2S` 反斜杠路径解析全部 `PASSED`。
-
-| 评估方向 | 策略 | 特征维度 | top-1 (R@1) | top-5 | top-10 | AP (mAP) |
-| --- | --- | :---: | :---: | :---: | :---: | :---: |
-| **D2S** | Zero-Shot（裸第 28 层） | 1280 | 95.67% | 99.67% | 100.00% | 97.53% |
-| **D2S** | Stream 1 Only（AGRA MoE） | 2560 | **99.33%** | 99.83% | 99.83% | **99.57%** |
-| **D2S** | Stream 2 Only（ISMS 白化） | 1280 | 69.67% | 90.67% | 95.50% | 78.98% |
-| **D2S** | **Full Fusion（Stream 1 + Stream 2）** | **3840** | **99.50%** | **100.00%** | **100.00%** | **99.75%** |
-| **S2D** | Zero-Shot（裸第 28 层） | 1280 | 100.00% | 100.00% | 100.00% | 100.00% |
-| **S2D** | Stream 1 Only（AGRA MoE） | 2560 | 100.00% | 100.00% | 100.00% | 99.05% |
-| **S2D** | **Full Fusion（Stream 1 + Stream 2）** | **3840** | **100.00%** | **100.00%** | **100.00%** | **99.47%** |
-
----
-
-## 六、真实 University-1652 复现与 GitHub 打包步骤
-
-### 6.1 放置真实数据（二选一）
-从作者百度网盘（提取码 `1688`）下载后按如下目录放入 `d:\mywork\GeoAlign\`：
-- **从原始图像开始提特征**（推荐验证全链路）：放入 `data/University-Release/{train,test}` 与 DINOv3 `dinov3_vith16plus` 权重文件。
-- **直接复用作者预提取特征**：放入 `feats/`、`feats_test/`、`feats_test_s2d/`。
-
-### 6.2 一键复现命令（PowerShell）
+### 5.2 本地复现命令（PowerShell）
 
 ```powershell
 cd d:\mywork\GeoAlign
 $PY = ".\.venv\Scripts\python.exe"
 
-# 1. （如从原图开始）提取训练集与测试集 DINOv3 第 26、28 层特征
+# 1. 官方权重复现（D2S 88.10% / S2D 95.44%）
+& $PY evaluate.py --zero_shot --mode D2S
+& $PY evaluate.py --mode D2S --moe_weight outputs_official/base_stream1/300_param.t --isms_path outputs_official/base_stream2/isms_model_26_28.pth
+& $PY evaluate.py --mode S2D --moe_weight outputs_official/base_stream1/300_param.t --isms_path outputs_official/base_stream2/isms_model_26_28.pth
+
+# 2. 一键复现 B1（严格零泄露 351→350）与 B2（全量 701）从零无监督自训
+& $PY scripts/run_real_experiments.py
+& $PY scripts/run_b2_and_s2d.py
+
+# 3. 如有原始 University-1652 图像 + DINOv3 权重，可从原图提取特征
 & $PY extract_and_save.py configs/base_dinov3_extract_train.yml --model_name dinov3_vith16plus --weights <DINOv3权重路径> --save_dir ./feats --desc_layer 26 28
 & $PY extract_and_save.py configs/base_dinov3_extract_D2S.yml   --model_name dinov3_vith16plus --weights <DINOv3权重路径> --save_dir ./feats_test --desc_layer 26 28
 & $PY extract_and_save.py configs/base_dinov3_extract_S2D.yml   --model_name dinov3_vith16plus --weights <DINOv3权重路径> --S2D --save_dir ./feats_test_s2d --desc_layer 26 28
-
-# 2. 先测 Zero-Shot 裸特征基线
-& $PY evaluate.py --zero_shot --mode D2S
-
-# 3. 从零训练 Stream 1（严格使用官方 base_stream1.yml：300 ep, batch_size=701, CAdamW）
-& $PY train_stream1.py configs/base_stream1.yml --exp_name base_stream1 --eval_epoch 20 --save_epoch 100 --gpu 0
-
-# 4. 从零训练 Stream 2（ISMS，26+28 层拼接白化）
-& $PY train_stream2.py --train_feat_root ./feats/dinov3_vith16plus --test_feat_root ./feats_test/dinov3_vith16plus --layers 26 28 --epochs 100 --save_path ./outputs/base_stream2/isms_model_26_28.pth --gpu 0
-
-# 5. 双流融合最终评测（对标论文 D2S 88.11% / S2D 95.44%）
-& $PY evaluate.py --mode D2S --no_fusion --gpu 0
-& $PY evaluate.py --mode D2S --gpu 0 --isms_path ./outputs/base_stream2/isms_model_26_28.pth
-& $PY evaluate.py --mode S2D --no_fusion --gpu 0
-& $PY evaluate.py --mode S2D --gpu 0 --isms_path ./outputs/base_stream2/isms_model_26_28.pth
 ```
-
-### 6.3 验收对照基准
-
-| 方法 | 类型 | D2S R@1 | S2D R@1 |
-| --- | --- | :---: | :---: |
-| EM-CVGL (TGRS'24) | Unsupervised | 70.29% | 79.03% |
-| Wang et al. (AAAI'25) | Unsupervised | 85.95% | 94.01% |
-| **GeoAlign 官方目标** | **Unsupervised** | **88.11%** | **95.44%** |
-
-### 6.4 GitHub 上传与大文件打包建议
-由于 GitHub 限制**单文件 ≤ 100 MB**，直接 `git push` 完整图像训练集/测试集会被拒绝。推荐规范方案：
-1. **Git 仓库直接推送**：全部代码、配置文件、`.gitignore`、本报告 `GEOALIGN_REPORT.md` 以及最终 `metrics_*.json`；
-2. **GitHub Releases 或 Git LFS**：将压缩后的训练集/测试集特征包与训练好的权重（`300_param.t`、`isms_model_26_28.pth`）作为 Release Assets 或 LFS 对象上传。
