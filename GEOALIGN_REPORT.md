@@ -219,3 +219,54 @@ $PY = ".\.venv\Scripts\python.exe"
 & $PY extract_and_save.py configs/base_dinov3_extract_D2S.yml   --model_name dinov3_vith16plus --weights <DINOv3权重路径> --save_dir ./feats_test --desc_layer 26 28
 & $PY extract_and_save.py configs/base_dinov3_extract_S2D.yml   --model_name dinov3_vith16plus --weights <DINOv3权重路径> --S2D --save_dir ./feats_test_s2d --desc_layer 26 28
 ```
+
+---
+
+## 七、本项目产出代码、脚本与数据文件清单
+
+为便于汇报审查与后续复现，下表完整列出本仓库及 Release 中由本项目独立产出或修复的所有文件（不包含任何作者网盘提供的第三方特征或官方权重）。
+
+### 表 7.1：自研/修复代码与自动化脚本
+
+| 文件路径 | 产出类型 | 大小 / 范围 | 核心功能与用途 |
+| --- | :---: | :---: | --- |
+| [`train_stream1.py`](train_stream1.py) | 完整实现 | 核心训练脚本 | Stream 1（`AutoEnc_MoE`）无监督训练：`CAdamW`、Cosine Warmup、显式搬移 `logit_scale` 到 CUDA、在线 D2S 评测、最优/最终权重与 JSON 日志导出 |
+| [`utils/losses.py`](utils/losses.py) | 完整实现 | 核心损失模块 | `CycleAELoss`：自/循环重构、Z-score + 置信度门控 Log-Domain Sinkhorn OTCA 蒸馏、严格互近邻 `filter_InfoNCE`、潜空间循环与 MoE 辅助损失 |
+| [`train_stream2.py`](train_stream2.py) | 完整实现 | 核心训练脚本 | Stream 2（`ISMS`）无监督训练：1:1 卫星/无人机视角均衡采样、保存官方兼容 `isms_model_26_28.pth` |
+| [`utils/unsupervised_losses.py`](utils/unsupervised_losses.py) | 完整实现 | 核心损失模块 | `ISMSLoss`：MSE 重构、`/d` 尺度 Stiefel 行正交、`/d` 尺度非对角去相关、FastICA 负熵非高斯性代理 |
+| [`data/dataset.py`](data/dataset.py) | 跨平台修复 | 数据加载模块 | 修复 Windows `\` 路径分隔符解析与 PyTorch 2.6+ `weights_only=False` |
+| [`extract_and_save.py`](extract_and_save.py) | 跨平台修复 | 特征提取脚本 | 修复 `time.asctime()` 在 Windows 下含非法 `:` 的日志文件名、可选 `cv2` 导入、去硬编码路径 |
+| [`evaluate.py`](evaluate.py) | 修复与增强 | 统一评测脚本 | 适配 Windows/PyTorch 2.7，新增 `--zero_shot`、`--isms_only`、`--no_fusion`、`--feat_root` 参数 |
+| [`configs/*.yml`](configs/) | 跨平台修复 | 配置文件组 | 移除 `/root/autodl-tmp/` 硬编码路径，适配本地相对路径 |
+| [`scripts/verify_pipeline.py`](scripts/verify_pipeline.py) | 新增脚本 | 11.6 KB | 701 场景合成跨视角基准自检脚本，用于无真实特征时验证训练与评测管线 |
+| [`scripts/run_real_experiments.py`](scripts/run_real_experiments.py) | 新增脚本 | 10.9 KB | 真实 University-1652 官方复现与协议 B1（严格零泄露 351→350 未见场景）训练评测脚本 |
+| [`scripts/run_b2_and_s2d.py`](scripts/run_b2_and_s2d.py) | 新增脚本 | 8.0 KB | 协议 B2（全量 701 场景无监督自训）及全量 S2D 交叉评测与结果汇总脚本 |
+| [`models/*.py`](models/) | 官方原样保留 | 零改动 | `autoenc_moe.py`、`moe_layer.py`、`unsupervised_fusion.py` 保持与官方权重 100% 兼容 |
+
+### 表 7.2：仓库内结构化实验指标日志（`results/`）
+
+| 文件路径 | 大小 | 内容说明 |
+| --- | :---: | --- |
+| [`results/real_u1652_d2s_summary.json`](results/real_u1652_d2s_summary.json) | 1.9 KB | D2S 全部对比层级汇总指标（Zero-Shot、Official、B1 未见/全量泛化、B2 全量自训） |
+| [`results/real_u1652_s2d_summary.json`](results/real_u1652_s2d_summary.json) | 1.4 KB | S2D 全量（`701 × 51,355`）汇总指标（Zero-Shot、Official、B1 泛化、B2 自训） |
+| [`results/b1_metrics_stream1.json`](results/b1_metrics_stream1.json) | 169.6 KB | 协议 B1 Stream 1（300 ep）逐 Epoch 损失、OTCA `p_max`、互近邻与检索指标日志 |
+| [`results/b1_metrics_stream2.json`](results/b1_metrics_stream2.json) | 36.4 KB | 协议 B1 Stream 2（80 ep）逐 Epoch 重构、正交误差、去相关与 FastICA 指标日志 |
+| [`results/b2_metrics_stream1.json`](results/b2_metrics_stream1.json) | 170.1 KB | 协议 B2 Stream 1（300 ep）逐 Epoch 损失、OTCA `p_max`、互近邻与检索指标日志 |
+| [`results/b2_metrics_stream2.json`](results/b2_metrics_stream2.json) | 18.7 KB | 协议 B2 Stream 2（40 ep）逐 Epoch 重构、正交误差、去相关与 FastICA 指标日志 |
+
+### 表 7.3：Release 自训权重包内部文件清单（`geoalign_self_trained_weights.zip`，307.13 MB）
+
+托管位置：[GitHub Release `v1.0-u1652-reproduction`](https://github.com/mythccyyjj/GeoAlign-Reproduction/releases/tag/v1.0-u1652-reproduction)（共 10 个文件，**仅含本项目自训产出**）：
+
+| 压缩包内文件路径 | 大小 | 说明 |
+| --- | :---: | --- |
+| `outputs_self_trained/b1_stream1/300_param.t` | 128.34 MB | B1 严格零泄露（351→350）自训 Stream 1 `AutoEnc_MoE` 权重 |
+| `outputs_self_trained/b1_stream1/b1_stream1.yml` | < 0.01 MB | B1 Stream 1 训练超参配置文件 |
+| `outputs_self_trained/b1_stream1/metrics_stream1.json` | 0.16 MB | B1 Stream 1 逐 Epoch 训练与评测日志 |
+| `outputs_self_trained/b1_stream2/isms_model_26_28.pth` | 25.03 MB | B1 自训 Stream 2 `ISMS` 权重（80 ep） |
+| `outputs_self_trained/b1_stream2/metrics_stream2.json` | 0.03 MB | B1 Stream 2 逐 Epoch 训练日志 |
+| `outputs_self_trained/b2_stream1/300_param.t` | 128.34 MB | B2 全量 701 场景自训 Stream 1 `AutoEnc_MoE` 权重 |
+| `outputs_self_trained/b2_stream1/b2_stream1.yml` | < 0.01 MB | B2 Stream 1 训练超参配置文件 |
+| `outputs_self_trained/b2_stream1/metrics_stream1.json` | 0.16 MB | B2 Stream 1 逐 Epoch 训练与评测日志 |
+| `outputs_self_trained/b2_stream2/isms_model_26_28.pth` | 25.03 MB | B2 自训 Stream 2 `ISMS` 权重（40 ep） |
+| `outputs_self_trained/b2_stream2/metrics_stream2.json` | 0.02 MB | B2 Stream 2 逐 Epoch 训练日志 |
